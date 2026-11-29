@@ -106,19 +106,29 @@ function collectPins(input: InferSchSymbolInput) {
     }
   }
 
-  // Label-keyed datasheet attributes are expanded onto physical pins, including
-  // repeated VDD/GND labels. Physical identifiers remain distinct.
+  for (const physical of Object.values(input.terminalRoles ?? {}))
+    ensurePin(canonicalPin(physical))
+
+  // Label-keyed and terminalRole-keyed datasheet attributes are expanded onto
+  // physical pins, including repeated VDD/GND labels. Physical identifiers remain distinct.
   for (const [key, attributes] of Object.entries(input.pinAttributes ?? {})) {
     const physicalKey = /^(?:pin)?\d+$/.test(key)
     const pins = physicalKey
       ? [canonicalPin(key)]
-      : Object.entries(pinLabels)
-          .filter(([, labels]) =>
-            labels.some(
-              (label) => normalizedRole(label) === normalizedRole(key),
-            ),
-          )
-          .map(([pin]) => pin as PhysicalPin)
+      : [
+          ...new Set([
+            ...Object.entries(pinLabels)
+              .filter(([, labels]) =>
+                labels.some(
+                  (label) => normalizedRole(label) === normalizedRole(key),
+                ),
+              )
+              .map(([pin]) => pin as PhysicalPin),
+            ...Object.entries(input.terminalRoles ?? {})
+              .filter(([role]) => normalizedRole(role) === normalizedRole(key))
+              .map(([, pin]) => canonicalPin(pin)),
+          ]),
+        ]
     if (!pins.length)
       throw new TypeError(
         `Pin attribute key ${JSON.stringify(key)} matches no physical pin or label`,
@@ -140,8 +150,6 @@ function collectPins(input: InferSchSymbolInput) {
       pinAttributes[pin] = { ...existing, ...attributes }
     }
   }
-  for (const physical of Object.values(input.terminalRoles ?? {}))
-    ensurePin(canonicalPin(physical))
   const physicalPins = (Object.keys(pinLabels) as PhysicalPin[]).sort(
     (a, b) => pinNumber(a) - pinNumber(b),
   )
@@ -232,7 +240,9 @@ function tryBuiltin(
   if (!symbol)
     throw new Error(`Missing builtin symbol ${definition.symbolName}`)
   const symbolPinMapping: Record<string, PhysicalPin> = {}
+  const suppliedRoles = Object.entries(input.terminalRoles ?? {})
   if (!definition.roles) {
+    if (suppliedRoles.length > 0) return
     if (base.physicalPins.length !== 2 || symbol.ports.length !== 2) return
     // Only unpolarized two-terminal families reach this branch. Drawing pin
     // order is independent of package numbering (e.g. physical pins 3 and 7).
@@ -242,18 +252,38 @@ function tryBuiltin(
       ] = base.physicalPins[index]
     })
   } else {
-    for (const [terminal, aliases] of Object.entries(definition.roles)) {
-      const normalizedAliases = [terminal, ...aliases].map(normalizedRole)
-      const explicitRoles = Object.entries(input.terminalRoles ?? {})
+    const roleEntries = Object.entries(definition.roles).map(
+      ([terminal, aliases]) =>
+        [terminal, [terminal, ...aliases].map(normalizedRole)] as const,
+    )
+    const hasUnrecognizedRole = suppliedRoles.some(
+      ([role]) =>
+        !roleEntries.some(([, normalizedAliases]) =>
+          normalizedAliases.includes(normalizedRole(role)),
+        ),
+    )
+    if (hasUnrecognizedRole) return
+
+    for (const [terminal, normalizedAliases] of roleEntries) {
+      const explicitRoles = suppliedRoles
         .filter(([role]) => normalizedAliases.includes(normalizedRole(role)))
         .map(([, pin]) => canonicalPin(pin))
       const matchingPins = explicitRoles.length
         ? [...new Set(explicitRoles)]
-        : base.physicalPins.filter((pin) =>
-            base.pinLabels[pin].some((label) =>
+        : base.physicalPins.filter((pin) => {
+            const matchesThisRole = base.pinLabels[pin].some((label) =>
               normalizedAliases.includes(normalizedRole(label)),
-            ),
-          )
+            )
+            if (!matchesThisRole) return false
+            const matchesConflictingRole = roleEntries.some(
+              ([otherTerminal, otherAliases]) =>
+                otherTerminal !== terminal &&
+                base.pinLabels[pin].some((label) =>
+                  otherAliases.includes(normalizedRole(label)),
+                ),
+            )
+            return !matchesConflictingRole
+          })
       if (matchingPins.length !== 1) return
       symbolPinMapping[terminal] = matchingPins[0]
     }
